@@ -1,0 +1,88 @@
+name: Generate SBOM
+
+on:
+  push:
+    branches:
+      - main
+    # Only dependency changes matter; content-only commits are skipped.
+    paths:
+      - package.json
+      - yarn.lock
+      - .github/workflows/sbom.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DTRACK_URL: ${{ secrets.DTRACK_URL }}
+  DTRACK_PROJECT: docs.circonus.com
+
+jobs:
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Syft catalogs the JavaScript packages from yarn.lock without
+      # needing an install or a build.
+      # The spec version is pinned because Syft defaults to the newest
+      # CycloneDX spec (1.7+), which our Dependency-Track version rejects; raise
+      # it when the server is upgraded.
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json@1.6
+          output-file: sbom.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      # Syft describes a scanned directory as a "file" component, and
+      # Dependency-Track uses that type as the project's classifier.
+      - name: Mark SBOM as an application
+        env:
+          PROJECT_VERSION: ${{ github.ref_name }}
+        run: |
+          jq --arg name "${DTRACK_PROJECT}" --arg version "${PROJECT_VERSION}" \
+            '.metadata.component.type = "application"
+             | .metadata.component.name = $name
+             | .metadata.component.version = $version' \
+            sbom.cdx.json > sbom.tmp.json
+          mv sbom.tmp.json sbom.cdx.json
+
+      # Saved after the step above, so this is exactly what Dependency-Track receives.
+      - name: Save SBOM as workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          if-no-files-found: error
+
+      # Uploaded as the branch name (main), so Dependency-Track tracks
+      # the latest main state.
+      - name: Upload SBOM to Dependency-Track
+        env:
+          DTRACK_API_KEY: ${{ secrets.DTRACK_API_KEY }}
+          PROJECT_VERSION: ${{ github.ref_name }}
+        run: |
+          if [[ -z "${DTRACK_API_KEY}" || -z "${DTRACK_URL}" ]]; then
+            echo "::error::DTRACK_URL and DTRACK_API_KEY secrets must both be set"
+            exit 1
+          fi
+          DTRACK_URL="${DTRACK_URL%/}"
+
+          status=$(curl --silent --show-error \
+            -o response.txt -w '%{http_code}' \
+            -X POST "${DTRACK_URL}/api/v1/bom" \
+            -H "X-Api-Key: ${DTRACK_API_KEY}" \
+            --form-string "autoCreate=true" \
+            --form-string "projectName=${DTRACK_PROJECT}" \
+            --form-string "projectVersion=${PROJECT_VERSION}" \
+            -F "bom=@sbom.cdx.json")
+          echo "HTTP ${status}"
+          cat response.txt; echo
+          if [[ "${status}" != 2* ]]; then
+            echo "::error::SBOM upload failed with HTTP ${status}"
+            exit 1
+          fi
